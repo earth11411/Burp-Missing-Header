@@ -39,7 +39,7 @@ CAUTION_CORS_METHODS = ["PUT", "DELETE"]
 # --- Header attribute/value validators -----------------------------------
 # Each function receives the raw header value (or None if the header was
 # absent) and returns a (status, note) tuple. "status" is one of:
-#   Missing / Present / Weak / N/A
+#   Missing / Present / Misconfigured / N/A
 # "note" is a short, human readable explanation used in the detailed report.
 
 def _check_hsts_value(value):
@@ -60,25 +60,56 @@ def _check_hsts_value(value):
     if "includesubdomains" not in v:
         issues.append("missing 'includeSubDomains'")
     if issues:
-        return ("Weak", "; ".join(issues))
+        return ("Misconfigured", "; ".join(issues))
     return ("Present", "max-age and includeSubDomains correctly configured")
 
 def _check_csp_value(value):
     """Validate Content-Security-Policy for common weakening directives."""
     if value is None:
         return ("Missing", "Header not present")
-    v = value.lower()
+    # Parse into {directive: [sources]}; first occurrence wins (per CSP spec)
+    directives = {}
+    for part in value.lower().split(";"):
+        tokens = part.split()
+        if tokens and tokens[0] not in directives:
+            directives[tokens[0]] = tokens[1:]
+
+    def effective(name):
+        # script-src / style-src fall back to default-src when not defined
+        if name in directives:
+            return name, directives[name]
+        if "default-src" in directives:
+            return "default-src", directives["default-src"]
+        return None, None
+
+    def has_nonce_or_hash(srcs):
+        # In CSP Level 2+, a nonce/hash makes browsers ignore 'unsafe-inline'
+        return any(s.startswith("'nonce-") or s.startswith("'sha256-") or
+                   s.startswith("'sha384-") or s.startswith("'sha512-") for s in srcs)
+
     issues = []
-    if "unsafe-inline" in v:
-        issues.append("allows 'unsafe-inline'")
-    if "unsafe-eval" in v:
-        issues.append("allows 'unsafe-eval'")
-    if re.search(r"(default-src|script-src|style-src)\s*[^;]*\*(?!\.)", v):
-        issues.append("uses a wildcard ('*') source")
-    if "default-src" not in v and "script-src" not in v:
-        issues.append("missing both 'default-src' and 'script-src' directives")
+    s_name, s_srcs = effective("script-src")
+    if s_srcs is None:
+        issues.append("missing both 'default-src' and 'script-src' directives (no script restriction)")
+    else:
+        if "'unsafe-inline'" in s_srcs and not has_nonce_or_hash(s_srcs):
+            issues.append("[High] '{}' allows 'unsafe-inline' - inline <script> runs, CSP gives little XSS protection".format(s_name))
+        if "'unsafe-eval'" in s_srcs:
+            issues.append("[Medium] '{}' allows 'unsafe-eval' - eval()/new Function() permitted".format(s_name))
+        if "*" in s_srcs or "http:" in s_srcs or "https:" in s_srcs or "data:" in s_srcs:
+            issues.append("[High] '{}' allows scripts from any origin ('*', 'http:', 'https:' or 'data:')".format(s_name))
+
+    st_name, st_srcs = effective("style-src")
+    if st_srcs is not None:
+        if "'unsafe-inline'" in st_srcs and not has_nonce_or_hash(st_srcs):
+            issues.append("[Low] '{}' allows 'unsafe-inline' - inline CSS permitted (CSS injection / UI redressing risk, not script execution)".format(st_name))
+        if "*" in st_srcs:
+            issues.append("[Low] '{}' allows styles from any origin ('*')".format(st_name))
+
+    if "default-src" in directives and "*" in directives["default-src"]:
+        issues.append("[Medium] 'default-src' uses a wildcard ('*') source")
     if issues:
-        return ("Weak", "; ".join(issues))
+        return ("Misconfigured", "; ".join(issues))
     return ("Present", "No wildcard / unsafe-inline / unsafe-eval directives found")
 
 def _check_xfo_value(value):
@@ -88,14 +119,14 @@ def _check_xfo_value(value):
     v = value.strip().lower()
     if v == "deny" or v == "sameorigin" or v.startswith("allow-from"):
         return ("Present", "")
-    return ("Weak", "Unrecognized value '{}' (expected DENY, SAMEORIGIN or ALLOW-FROM uri)".format(value))
+    return ("Misconfigured", "Unrecognized value '{}' (expected DENY, SAMEORIGIN or ALLOW-FROM uri)".format(value))
 
 def _check_xcto_value(value):
     """Validate X-Content-Type-Options is exactly 'nosniff'."""
     if value is None:
         return ("Missing", "Header not present")
     if value.strip().lower() != "nosniff":
-        return ("Weak", "Value should be exactly 'nosniff', found '{}'".format(value))
+        return ("Misconfigured", "Value should be exactly 'nosniff', found '{}'".format(value))
     return ("Present", "")
 
 def _check_xxss_value(value):
@@ -108,7 +139,7 @@ def _check_xxss_value(value):
     v = value.strip()
     if v == "0":
         return ("Present", "Explicitly disabled, as recommended")
-    return ("Weak", "Deprecated header is enabled ('{}'). Remove it or set it to '0' and rely on CSP instead".format(value))
+    return ("Misconfigured", "Deprecated header is enabled ('{}'). Remove it or set it to '0' and rely on CSP instead".format(value))
 
 def _check_cors_methods_value(value):
     """
@@ -121,7 +152,7 @@ def _check_cors_methods_value(value):
     high_risk = [m for m in methods if m in HIGH_RISK_CORS_METHODS]
     caution = [m for m in methods if m in CAUTION_CORS_METHODS]
     if high_risk:
-        return ("Weak", "Dangerous method(s) allowed: {}. TRACE/CONNECT should be explicitly disabled".format(", ".join(high_risk)))
+        return ("Misconfigured", "Dangerous method(s) allowed: {}. TRACE/CONNECT should be explicitly disabled".format(", ".join(high_risk)))
     if caution:
         return ("Present", "Allowed: {}. Note: {} should only be permitted if actually required".format(", ".join(methods), ", ".join(caution)))
     return ("Present", "Allowed: {}".format(", ".join(methods)) if methods else "")
@@ -129,34 +160,42 @@ def _check_cors_methods_value(value):
 def _check_cache_control_value(present_headers_map):
     """
     Validate Cache-Control against the two recommended patterns:
-      1) Permissive (store + revalidate): no-cache, must-revalidate + ETag
-      2) Strict (no caching at all): no-store, no-cache, must-revalidate,
-         max-age=0 + Pragma: no-cache + Expires: 0
+      1) Strict (no caching at all): no-store
+         (optionally + no-cache, must-revalidate, max-age=0, Pragma: no-cache, Expires: 0)
+      2) Revalidate (store, but always check with the server first): no-cache
+         + a validator (ETag or Last-Modified).
+    Per RFC 9111, 'no-cache' already forces revalidation on EVERY use, so
+    'must-revalidate' is redundant alongside it and is not required.
     """
     cache_control = present_headers_map.get("cache-control")
     if cache_control is None:
         return ("Missing", "No Cache-Control header found; responses may be cached indefinitely by the browser")
     v = cache_control.lower()
-    has_no_store = "no-store" in v
-    has_no_cache = "no-cache" in v
-    has_must_revalidate = "must-revalidate" in v
+    directives = [d.strip().split("=", 1)[0] for d in v.split(",") if d.strip()]
+    has_no_store = "no-store" in directives
+    has_no_cache = "no-cache" in directives
     pragma = present_headers_map.get("pragma", "")
     expires = present_headers_map.get("expires", "")
     etag = present_headers_map.get("etag")
+    last_modified = present_headers_map.get("last-modified")
 
-    if has_no_store and has_no_cache and has_must_revalidate:
-        notes = ["Strict no-cache policy (no-store, no-cache, must-revalidate)"]
+    if has_no_store:
+        notes = ["Strict no-cache policy (no-store)"]
         if "no-cache" not in pragma.lower():
-            notes.append("missing 'Pragma: no-cache'")
+            notes.append("tip: add 'Pragma: no-cache' for legacy HTTP/1.0 caches")
         if expires.strip() != "0":
-            notes.append("missing 'Expires: 0'")
+            notes.append("tip: add 'Expires: 0' for legacy caches")
         return ("Present", "; ".join(notes))
-    if has_no_cache and has_must_revalidate and not has_no_store:
-        notes = ["Permissive caching with mandatory revalidation (no-cache, must-revalidate)"]
-        if not etag:
-            notes.append("missing ETag for revalidation")
-        return ("Present", "; ".join(notes))
-    return ("Weak", "Does not enforce no-cache/no-store + must-revalidate; response may be cached and reused without revalidation")
+    if has_no_cache:
+        validators = []
+        if etag:
+            validators.append("ETag")
+        if last_modified:
+            validators.append("Last-Modified")
+        if validators:
+            return ("Present", "Revalidate-every-time policy (no-cache) with validator: {}".format(", ".join(validators)))
+        return ("Present", "Revalidate-every-time policy (no-cache); note: no ETag/Last-Modified, so every request re-downloads the full response")
+    return ("Misconfigured", "Neither 'no-store' nor 'no-cache' is set; response may be cached and reused without revalidation")
 # ---------------------------------------------------------------------------
 
 class BurpExtender(IBurpExtender, ITab):
@@ -622,8 +661,8 @@ class BurpExtender(IBurpExtender, ITab):
             raw_value = present_headers_map.get(header_name_lower)
             status, note = _check_xcto_value(raw_value)
             header_details["X-Content-Type-Options"] = (status, raw_value or "", note)
-            if status in ("Missing", "Weak"):
-                missing.append("X-Content-Type-Options" + (" (Weak)" if status == "Weak" else ""))
+            if status in ("Missing", "Misconfigured"):
+                missing.append("X-Content-Type-Options" + (" (Misconfigured)" if status == "Misconfigured" else ""))
 
             # 2. Referrer-Policy
             header_name_lower = "referrer-policy"
@@ -647,8 +686,8 @@ class BurpExtender(IBurpExtender, ITab):
                 raw_value = present_headers_map.get(header_name_lower)
                 status, note = _check_hsts_value(raw_value)
                 header_details["Strict-Transport-Security"] = (status, raw_value or "", note)
-                if status in ("Missing", "Weak"):
-                    missing.append("Strict-Transport-Security" + (" (Weak)" if status == "Weak" else ""))
+                if status in ("Missing", "Misconfigured"):
+                    missing.append("Strict-Transport-Security" + (" (Misconfigured)" if status == "Misconfigured" else ""))
             else:
                 header_details["Strict-Transport-Security"] = ("N/A (HTTP)", "", "HSTS only applies to HTTPS responses")
 
@@ -656,8 +695,8 @@ class BurpExtender(IBurpExtender, ITab):
             csp_raw = present_headers_map.get("content-security-policy")
             csp_status, csp_note = _check_csp_value(csp_raw)
             header_details["Content-Security-Policy"] = (csp_status, csp_raw or "", csp_note)
-            if csp_status in ("Missing", "Weak"):
-                missing.append("Content-Security-Policy" + (" (Weak)" if csp_status == "Weak" else ""))
+            if csp_status in ("Missing", "Misconfigured"):
+                missing.append("Content-Security-Policy" + (" (Misconfigured)" if csp_status == "Misconfigured" else ""))
 
             has_frame_ancestors = bool(csp_raw) and "frame-ancestors" in csp_raw.lower()
             xfo_raw = present_headers_map.get("x-frame-options")
@@ -666,28 +705,28 @@ class BurpExtender(IBurpExtender, ITab):
             else:
                 xfo_status, xfo_note = _check_xfo_value(xfo_raw)
                 header_details["X-Frame-Options"] = (xfo_status, xfo_raw or "", xfo_note)
-                if xfo_status in ("Missing", "Weak"):
-                    missing.append("X-Frame-Options" + (" (Weak)" if xfo_status == "Weak" else ""))
+                if xfo_status in ("Missing", "Misconfigured"):
+                    missing.append("X-Frame-Options" + (" (Misconfigured)" if xfo_status == "Misconfigured" else ""))
 
             # 6. X-XSS-Protection (deprecated - absence is fine, presence must be '0')
             xxss_raw = present_headers_map.get("x-xss-protection")
             xxss_status, xxss_note = _check_xxss_value(xxss_raw)
             header_details["X-XSS-Protection"] = (xxss_status, xxss_raw or "", xxss_note)
-            if xxss_status == "Weak":
-                missing.append("X-XSS-Protection (Weak)")
+            if xxss_status == "Misconfigured":
+                missing.append("X-XSS-Protection (Misconfigured)")
 
             # 7. Access-Control-Allow-Methods (only meaningful if server returned it)
             acam_raw = present_headers_map.get("access-control-allow-methods")
             acam_status, acam_note = _check_cors_methods_value(acam_raw)
             header_details["Access-Control-Allow-Methods"] = (acam_status, acam_raw or "", acam_note)
-            if acam_status == "Weak":
-                missing.append("Access-Control-Allow-Methods (Weak)")
+            if acam_status == "Misconfigured":
+                missing.append("Access-Control-Allow-Methods (Misconfigured)")
 
             # 8. Cache-Control (+ Pragma / Expires / ETag as supporting evidence)
             cache_status, cache_note = _check_cache_control_value(present_headers_map)
             header_details["Cache-Control"] = (cache_status, present_headers_map.get("cache-control", ""), cache_note)
-            if cache_status in ("Missing", "Weak"):
-                missing.append("Cache-Control" + (" (Weak)" if cache_status == "Weak" else ""))
+            if cache_status in ("Missing", "Misconfigured"):
+                missing.append("Cache-Control" + (" (Misconfigured)" if cache_status == "Misconfigured" else ""))
 
             missing_list_str = ", ".join(sorted(missing))
             if not missing_list_str:
@@ -899,7 +938,7 @@ class BurpExtender(IBurpExtender, ITab):
                     color = "black"
                     if status == "Missing":
                         color = "red"
-                    elif status == "Weak":
+                    elif status == "Misconfigured":
                         color = "orange"
                     elif status == "Present":
                         color = "green"
