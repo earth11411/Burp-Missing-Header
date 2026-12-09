@@ -2,10 +2,14 @@
 from burp import IBurpExtender, ITab
 from javax.swing import (JPanel, JTextArea, JButton, JScrollPane,
                          Box, JLabel, JSplitPane, JEditorPane, JFileChooser, JOptionPane,
-                         JTable, JComboBox, JTextField, JCheckBox, JTabbedPane)
+                         JTable, JComboBox, JTextField, JCheckBox, JTabbedPane,
+                         JProgressBar, BorderFactory, UIManager)
 from javax.swing import SwingUtilities
 from javax.swing.table import DefaultTableModel
-from java.awt import Font, BorderLayout, Dimension
+from javax.swing.border import EmptyBorder
+from javax.swing.event import DocumentListener
+from java.awt import (Font, BorderLayout, Dimension, GridBagLayout, GridBagConstraints,
+                      Insets, FlowLayout, GridLayout)
 from java.awt.event import ActionListener
 from java.io import File, BufferedWriter, FileWriter
 from java.net import URL
@@ -200,6 +204,40 @@ def _check_cache_control_value(present_headers_map):
     return ("Misconfigured", "Neither 'no-store' nor 'no-cache' is set; response may be cached and reused without revalidation")
 # ---------------------------------------------------------------------------
 
+# --- Test profiles (Web / API) ---------------------------------------------
+# Headers that only matter when a browser RENDERS the response (HTML pages).
+# Under the API profile they are reported as "N/A (API)" and never counted as findings.
+# Still assessed for APIs: Strict-Transport-Security, X-Content-Type-Options,
+# Cache-Control and Access-Control-Allow-Methods.
+API_NOT_APPLICABLE = [
+    "Content-Security-Policy",
+    "X-Frame-Options",
+    "X-XSS-Protection",
+    "Permissions-Policy",
+    "Referrer-Policy",
+]
+API_NA_NOTE = "Not assessed under the API profile (browser-rendering header; the response is data, not a page)"
+
+API_CONTENT_TYPES = ("text/plain", "text/csv", "application/x-ndjson", "application/graphql",
+                     "application/x-protobuf", "application/protobuf")
+
+def _detect_profile(content_type):
+    """Guess 'Web' or 'API' from the response Content-Type. Returns (profile, reason)."""
+    ct = (content_type or "").split(";")[0].strip().lower()
+    if not ct:
+        return ("Web", "auto: no Content-Type header, defaulted to Web")
+    if ct in ("text/html", "application/xhtml+xml") or ct.startswith("image/"):
+        return ("Web", "auto-detected from Content-Type: " + ct)
+    if "json" in ct or "xml" in ct or ct in API_CONTENT_TYPES or ct.startswith("application/grpc"):
+        return ("API", "auto-detected from Content-Type: " + ct)
+    return ("Web", "auto: Content-Type '" + ct + "' is not a known API type, defaulted to Web")
+
+def _resolve_profile(choice, content_type):
+    """choice is 'Auto', 'Web' or 'API' (from the drop-down)."""
+    if choice in ("Web", "API"):
+        return (choice, "selected manually")
+    return _detect_profile(content_type)
+
 class _CallbackActionListener(ActionListener):
     """Explicit ActionListener wrapper (JComboBox already has its own actionPerformed method,
     so Jython's 'component.actionPerformed = fn' shortcut cannot be used on it)."""
@@ -208,6 +246,20 @@ class _CallbackActionListener(ActionListener):
 
     def actionPerformed(self, event):
         self._callback(event)
+
+class _CallbackDocumentListener(DocumentListener):
+    """Calls callback() whenever the text of a document changes."""
+    def __init__(self, callback):
+        self._callback = callback
+
+    def insertUpdate(self, event):
+        self._callback()
+
+    def removeUpdate(self, event):
+        self._callback()
+
+    def changedUpdate(self, event):
+        self._callback()
 
 class BurpExtender(IBurpExtender, ITab):
 
@@ -219,121 +271,8 @@ class BurpExtender(IBurpExtender, ITab):
         # --- NEW: Store last scan results ---
         self._last_scan_results = []
 
-        # --- Create GUI ---
-        self._panel = JSplitPane(JSplitPane.VERTICAL_SPLIT)
-        self._panel.setResizeWeight(0.3) 
-
-        # Top Panel (Input)
-        input_panel = JPanel(BorderLayout(10, 10))
-        input_box = Box.createVerticalBox()
-        input_box.add(JLabel("Enter URLs (one per line, comma-separated allowed):"))
-        self._url_input = JTextArea(10, 80)
-        self._url_input.setText("https://google.com, https://example.com\nhttps://owasp.org")
-        input_box.add(JScrollPane(self._url_input))
-
-        # --- NEW: Cookie Panel ---
-        input_box.add(Box.createVerticalStrut(8))
-        input_box.add(JLabel("Cookies (optional) - Target: host (example.com), wildcard (*.example.com), "
-                             "URL prefix (https://example.com/app) or * = all hosts"))
-
-        cookie_row = Box.createHorizontalBox()
-        cookie_row.add(JLabel("Target: "))
-        self._cookie_target = JComboBox()
-        self._cookie_target.setEditable(True)
-        self._cookie_target.setPreferredSize(Dimension(260, 26))
-        self._cookie_target.setMaximumSize(Dimension(320, 26))
-        cookie_row.add(self._cookie_target)
-        cookie_row.add(Box.createHorizontalStrut(5))
-        cookie_row.add(JButton("Load Hosts", actionPerformed=self.load_hosts_into_combo))
-        cookie_row.add(Box.createHorizontalStrut(10))
-        cookie_row.add(JLabel("Cookie: "))
-        self._cookie_value = JTextField(40)
-        self._cookie_value.setMaximumSize(Dimension(2000, 26))
-        self._cookie_value.setToolTipText("e.g. SESSIONID=abc123; token=xyz  (a leading 'Cookie:' is stripped automatically)")
-        cookie_row.add(self._cookie_value)
-        cookie_row.add(Box.createHorizontalStrut(5))
-        cookie_row.add(JButton("Add", actionPerformed=self.add_cookie_rule))
-        cookie_row.add(Box.createHorizontalStrut(5))
-        cookie_row.add(JButton("Add to All Hosts", actionPerformed=self.add_cookie_all_hosts))
-        input_box.add(cookie_row)
-
-        self._cookie_model = DefaultTableModel(["Target", "Cookie"], 0)
-        self._cookie_table = JTable(self._cookie_model)  # cells are editable by double-click
-        self._cookie_table.getColumnModel().getColumn(0).setPreferredWidth(250)
-        self._cookie_table.getColumnModel().getColumn(1).setPreferredWidth(600)
-        cookie_scroll = JScrollPane(self._cookie_table)
-        cookie_scroll.setPreferredSize(Dimension(800, 90))
-        input_box.add(cookie_scroll)
-
-        cookie_btn_row = Box.createHorizontalBox()
-        cookie_btn_row.add(JButton("Remove Selected", actionPerformed=self.remove_cookie_rule))
-        cookie_btn_row.add(Box.createHorizontalStrut(10))
-        cookie_btn_row.add(JButton("Clear All Cookies", actionPerformed=self.clear_cookie_rules))
-        input_box.add(cookie_btn_row)
-        input_box.add(Box.createVerticalStrut(8))
-        self._cookie_rules = []
-        # --- End Cookie Panel ---
-
-        # --- NEW: Path mode ---
-        path_row = Box.createHorizontalBox()
-        self._use_path_checkbox = JCheckBox("Test the path as entered  (untick = ignore the path and test '/' of each host)", True)
-        path_row.add(self._use_path_checkbox)
-        path_row.add(Box.createHorizontalGlue())
-        input_box.add(path_row)
-        input_box.add(Box.createVerticalStrut(8))
-
-        # --- NEW: Button Panel with 3 Buttons ---
-        button_panel = Box.createHorizontalBox()
-        self._run_button = JButton("Run Scan", actionPerformed=self.start_scan)
-        self._stop_button = JButton("Stop", actionPerformed=self.stop_scan)
-        self._report_button = JButton("Report", actionPerformed=self.show_report)
-        self._details_button = JButton("Show Details", actionPerformed=self.show_details)
-        self._save_button = JButton("Save...", actionPerformed=self.show_save_options)
-        
-        # Disable report/details/stop buttons until scan is run
-        self._stop_button.setEnabled(False)
-        self._report_button.setEnabled(False)
-        self._details_button.setEnabled(False)
-        self._save_button.setEnabled(False)
-        
-        button_panel.add(self._run_button)
-        button_panel.add(Box.createHorizontalStrut(10)) # Spacer
-        button_panel.add(self._stop_button)
-        button_panel.add(Box.createHorizontalStrut(10)) # Spacer
-        button_panel.add(self._report_button)
-        button_panel.add(Box.createHorizontalStrut(10)) # Spacer
-        button_panel.add(self._details_button)
-        button_panel.add(Box.createHorizontalStrut(10)) # Spacer
-        button_panel.add(self._save_button)
-        input_box.add(button_panel)
-        # --- End NEW ---
-        
-        self._is_scanning = False
-        
-        input_panel.add(input_box, BorderLayout.CENTER)
-        self._panel.setTopComponent(input_panel)
-
-        # Bottom Panel (Results)
-        results_panel = JPanel(BorderLayout(10, 10))
-        results_box = Box.createVerticalBox()
-        results_box.add(JLabel("Results:"))
-        
-        self._results_output = JEditorPane("text/html", "<html><body>Ready. Please enter URLs and click 'Run Scan'.</body></html>")
-        self._results_output.setFont(Font("Monospaced", Font.PLAIN, 12))
-        self._results_output.setEditable(False)
-        results_scroll_pane = JScrollPane(self._results_output)
-        
-        results_box.add(results_scroll_pane)
-        
-        results_panel.add(results_box, BorderLayout.CENTER)
-        self._panel.setBottomComponent(results_panel)
-
-        # --- NEW: Single URL Test tab ---
-        self._single_running = False
-        self._single_panel = self._build_single_url_panel()
-        self._main_tabs = JTabbedPane()
-        self._main_tabs.addTab("Bulk Scan", self._panel)
-        self._main_tabs.addTab("Single URL Test", self._single_panel)
+        # --- Create GUI (see the 'UI construction' section) ---
+        self._build_ui()
 
         callbacks.addSuiteTab(self)
         print("Missing Header Checker extension loaded.")
@@ -516,6 +455,10 @@ class BurpExtender(IBurpExtender, ITab):
     # --- Button Action 1: Start Scan ---
     def start_scan(self, event):
         """Wrapper to run the scan in a new thread."""
+        if self._count_urls() == 0:
+            self._status_label.setText("Add at least one URL in '1. Targets' first.")
+            self._url_input.requestFocusInWindow()
+            return
         # Disable all buttons except Stop
         self._run_button.setEnabled(False)
         self._stop_button.setEnabled(True)
@@ -524,10 +467,16 @@ class BurpExtender(IBurpExtender, ITab):
         self._save_button.setEnabled(False)
         
         self._run_button.setText("Scanning...")
-        self._results_output.setText("<html><body>Starting scan...</body></html>")
+        self._set_html(self._results_output, "<html><body>Starting scan...</body></html>")
         
         self._is_scanning = True
         
+        self._scan_stopped = False
+        self._scan_done = 0
+        self._progress.setValue(0)
+        self._progress.setString("")
+        self._status_label.setText("Starting...")
+
         # Clear old results
         self._last_scan_results = []
         self._first_example_data = None
@@ -536,6 +485,8 @@ class BurpExtender(IBurpExtender, ITab):
         # Take a snapshot of cookie rules (read on the Swing thread)
         self._cookie_rules = self._snapshot_cookie_rules()
         self._use_given_path = self._use_path_checkbox.isSelected()
+        self._include_optional = self._optional_checkbox.isSelected()
+        self._profile_choice = unicode(self._profile_combo.getSelectedItem())
 
         # Run the full scan
         thread = threading.Thread(target=self.scan_urls) 
@@ -545,30 +496,30 @@ class BurpExtender(IBurpExtender, ITab):
         """Stops the running scan."""
         if self._is_scanning:
             self._is_scanning = False
+            self._scan_stopped = True
             self._stop_button.setEnabled(False)
-            self._results_output.setText("<html><body>Stopping scan... please wait for current request to finish.</body></html>")
+            self._status_label.setText("Stopping...")
+            self._set_html(self._results_output, "<html><body>Stopping scan... please wait for current request to finish.</body></html>")
 
     # --- Button Action 2: Show Report (Original Style) ---
     def show_report(self, event):
         """Shows the original report (summary table + example) from the last scan."""
         if not self._last_scan_results:
-            self._results_output.setText("<html><body>No results to display. Please 'Run Scan' first.</body></html>")
+            self._set_html(self._results_output, "<html><body>No results to display. Please 'Run Scan' first.</body></html>")
             return
             
         report_html = self.generate_report_html(self._last_scan_results)
-        self._results_output.setText(report_html)
-        self._results_output.setCaretPosition(0)
+        self._set_html(self._results_output, report_html)
 
     # --- Button Action 3: Show Details (Check.py Style) ---
     def show_details(self, event):
         """Shows detailed results (table per URL) from the last scan."""
         if not self._last_scan_results:
-            self._results_output.setText("<html><body>No results to display. Please 'Run Scan' first.</body></html>")
+            self._set_html(self._results_output, "<html><body>No results to display. Please 'Run Scan' first.</body></html>")
             return
             
         details_html = self.generate_details_html(self._last_scan_results)
-        self._results_output.setText(details_html)
-        self._results_output.setCaretPosition(0)
+        self._set_html(self._results_output, details_html)
 
     # --- Core Scan Logic (Runs in Thread) ---
     def process_single_url(self, original_url_str, results_summary):
@@ -673,7 +624,9 @@ class BurpExtender(IBurpExtender, ITab):
             response_info = self._helpers.analyzeResponse(response_to_analyze.getResponse())
             headers = response_info.getHeaders()
 
-            missing, header_details = self._analyze_headers(headers, final_url_for_analysis)
+            missing, header_details = self._analyze_headers(headers, final_url_for_analysis,
+                                                            getattr(self, "_include_optional", False),
+                                                            getattr(self, "_profile_choice", "Auto"))
             header_details["_cookie_applied"] = last_cookie_applied
 
             missing_list_str = ", ".join(sorted(missing))
@@ -731,6 +684,8 @@ class BurpExtender(IBurpExtender, ITab):
         # (original_url, final_url, missing_list_string, header_details_dict, first_example_data_dict)
         results_summary = []
         
+        total = len(all_urls)
+
         # Thread pool
         MAX_THREADS = 20
         executor = Executors.newFixedThreadPool(MAX_THREADS)
@@ -738,7 +693,7 @@ class BurpExtender(IBurpExtender, ITab):
         for original_url_str in all_urls:
             if not self._is_scanning:
                 break
-            executor.submit(lambda url=original_url_str: self.process_single_url(url, results_summary))
+            executor.submit(lambda url=original_url_str: self._scan_task(url, results_summary, total))
             
         executor.shutdown()
         
@@ -765,15 +720,28 @@ class BurpExtender(IBurpExtender, ITab):
         self._run_button.setText("Run Scan")
         self._stop_button.setEnabled(False)
         
-        if self._last_scan_results:
+        results = self._last_scan_results
+        if results:
             self._report_button.setEnabled(True)
             self._details_button.setEnabled(True)
             self._save_button.setEnabled(True)
-            self._results_output.setText("<html><body>Scan complete (or stopped). Click 'Report' or 'Show Details' to view results.</body></html>")
+
+            errors = len([r for r in results if "Error" in r[2]])
+            clean = len([r for r in results if "All required headers are present" in r[2]])
+            findings = len(results) - errors - clean
+            self._progress.setMaximum(max(len(results), 1))
+            self._progress.setValue(len(results))
+            self._progress.setString("{} done".format(len(results)))
+            self._status_label.setText("{}: {} URL{} - {} with findings, {} OK, {} error{}".format(
+                "Stopped" if self._scan_stopped else "Done", len(results), "" if len(results) == 1 else "s",
+                findings, clean, errors, "" if errors == 1 else "s"))
+            self.show_report(None)      # open the report straight away
         else:
-            self._results_output.setText("<html><body>Scan complete. No URLs were processed.</body></html>")
-            
-        self._results_output.setCaretPosition(0)
+            self._progress.setValue(0)
+            self._progress.setString("")
+            self._status_label.setText("Stopped" if self._scan_stopped else "No URLs were processed")
+            self._set_html(self._results_output, "<html><body>No URLs were processed.</body></html>")
+
         print("Scan complete.")
 
     # --- HTML Generator 1: Report (Summary + Example) ---
@@ -818,15 +786,7 @@ class BurpExtender(IBurpExtender, ITab):
         if first_example_data:
             report_html.append("<h2>The following HTTP response was analyzed and identified that the HTTP security headers are missing.</h2>")
             
-            report_html.append("<p><b>Example URL:</b> {}</p>".format(cgi.escape(first_example_data["url"])))
-            
-            # --- BUG FIX: Normalize URLs before comparing ---
-            orig_url_norm = first_example_data["url"].rstrip('/')
-            final_url_norm = first_example_data["final_url"].rstrip('/')
-            
-            if orig_url_norm != final_url_norm:
-                report_html.append("<p><b>Final URL Analyzed:</b> {}</p>".format(cgi.escape(first_example_data["final_url"])))
-            # --- END BUG FIX ---
+            report_html.append("<p><b>URL:</b> {}</p>".format(cgi.escape(first_example_data["final_url"])))
             
             report_html.append("<pre style='background-color: #eee; border: 1px solid #ccc; padding: 10px; word-wrap: break-word; white-space: pre-wrap;'>")
             report_html.append(cgi.escape(first_example_data["headers"]))
@@ -875,6 +835,8 @@ class BurpExtender(IBurpExtender, ITab):
                     report_html.append("<p><i>No header data to display (scan may have failed).</i></p>")
                 report_html.append("<br>")
                 continue
+
+            report_html.append(self._profile_line(header_details))
 
             if header_details.get("_cookie_applied"):
                 report_html.append("<p style='color:#336699;'><i>Authenticated request: cookie was sent with this request.</i></p>")
@@ -966,7 +928,7 @@ class BurpExtender(IBurpExtender, ITab):
                 writer.close()
                 print("File saved to: " + file_to_save.getAbsolutePath())
                 
-                SwingUtilities.invokeLater(lambda: self._results_output.setText(
+                SwingUtilities.invokeLater(lambda: self._set_html(self._results_output, 
                     "<html><body>"
                     "File successfully saved to:<br><b>" + file_to_save.getAbsolutePath() + "</b>"
                     "</body></html>"
@@ -974,11 +936,11 @@ class BurpExtender(IBurpExtender, ITab):
             except Exception as e:
                 import traceback
                 traceback.print_exc()
-                SwingUtilities.invokeLater(lambda: self._results_output.setText(
+                SwingUtilities.invokeLater(lambda: self._set_html(self._results_output, 
                     "<html><body>Error saving file: " + str(e) + "</body></html>"
                 ))
 
-    def _analyze_headers(self, headers, final_url):
+    def _analyze_headers(self, headers, final_url, include_optional=True, profile_choice="Auto"):
         """
         Run every header check against a list of raw response header lines.
         Returns (missing_list, header_details_dict). Shared by Bulk Scan and Single URL Test.
@@ -1001,17 +963,21 @@ class BurpExtender(IBurpExtender, ITab):
         if status in ("Missing", "Misconfigured"):
             missing.append("X-Content-Type-Options" + (" (Misconfigured)" if status == "Misconfigured" else ""))
 
-        # 2. Referrer-Policy
+        # 2. Referrer-Policy (optional - only when the checkbox is ticked)
         header_name_lower = "referrer-policy"
-        if header_name_lower not in present_headers_map:
+        if not include_optional:
+            pass
+        elif header_name_lower not in present_headers_map:
             missing.append("Referrer-Policy")
             header_details["Referrer-Policy"] = ("Missing", "", "")
         else:
             header_details["Referrer-Policy"] = ("Present", present_headers_map[header_name_lower], "")
 
-        # 3. Permissions-Policy
+        # 3. Permissions-Policy (optional - only when the checkbox is ticked)
         header_name_lower = "permissions-policy"
-        if header_name_lower not in present_headers_map:
+        if not include_optional:
+            pass
+        elif header_name_lower not in present_headers_map:
             missing.append("Permissions-Policy")
             header_details["Permissions-Policy"] = ("Missing", "", "")
         else:
@@ -1065,7 +1031,38 @@ class BurpExtender(IBurpExtender, ITab):
         if cache_status in ("Missing", "Misconfigured"):
             missing.append("Cache-Control" + (" (Misconfigured)" if cache_status == "Misconfigured" else ""))
 
+        # 9. Profile: under 'API', browser-rendering headers are not findings
+        profile, profile_reason = _resolve_profile(profile_choice, present_headers_map.get("content-type"))
+        header_details["_profile"] = profile
+        header_details["_profile_reason"] = profile_reason
+        if profile == "API":
+            for name in API_NOT_APPLICABLE:
+                if name in header_details:
+                    header_details[name] = ("N/A (API)", header_details[name][1], API_NA_NOTE)
+            missing = [m for m in missing if m.split(" (")[0] not in API_NOT_APPLICABLE]
+
         return missing, header_details
+
+    def _make_profile_combo(self):
+        combo = JComboBox()
+        for item in ("Auto", "Web", "API"):
+            combo.addItem(item)
+        combo.setPreferredSize(Dimension(80, 26))
+        combo.setMaximumSize(Dimension(80, 26))
+        combo.setToolTipText("Auto = API when the response Content-Type is JSON/XML/plain text, otherwise Web. "
+                             "API skips CSP, X-Frame-Options, X-XSS-Protection, Permissions-Policy and Referrer-Policy")
+        return combo
+
+    def _profile_line(self, header_details):
+        profile = header_details.get("_profile")
+        if not profile:
+            return ""
+        line = u"<p><b>Profile:</b> {} <span style='color:gray;'>({})</span></p>".format(
+            cgi.escape(profile), cgi.escape(header_details.get("_profile_reason", "")))
+        if profile == "API":
+            line += (u"<p style='color:gray;'><i>API profile: assessed Strict-Transport-Security, X-Content-Type-Options, "
+                     u"Cache-Control and Access-Control-Allow-Methods. Browser-rendering headers are marked N/A (API).</i></p>")
+        return line
 
     def _render_header_table(self, header_details):
         """HTML table of the per-header results (used by Show Details and Single URL Test)."""
@@ -1119,93 +1116,336 @@ class BurpExtender(IBurpExtender, ITab):
     # =========================================================================
     # Single URL Test tab
     # =========================================================================
+    # =========================================================================
+    # UI construction
+    # =========================================================================
+    def _build_ui(self):
+        self._is_scanning = False
+        self._scan_stopped = False
+        self._single_running = False
+        self._cookie_rules = []
+        self._panel = self._build_bulk_panel()
+        self._single_panel = self._build_single_url_panel()
+        self._main_tabs = JTabbedPane()
+        self._main_tabs.addTab("Bulk Scan", self._panel)
+        self._main_tabs.addTab("Single URL Test", self._single_panel)
+
+    # --- small UI helpers ----------------------------------------------------
+    def _section(self, title, component):
+        """Wrap a component in a titled, padded box."""
+        box = JPanel(BorderLayout())
+        box.setBorder(BorderFactory.createCompoundBorder(
+            BorderFactory.createTitledBorder(title), EmptyBorder(4, 8, 8, 8)))
+        box.add(component, BorderLayout.CENTER)
+        return box
+
+    def _hint(self, text):
+        """Secondary (muted) helper text."""
+        label = JLabel(text)
+        color = UIManager.getColor("Label.disabledForeground")
+        if color is not None:
+            label.setForeground(color)
+        return label
+
+    def _gbc(self, x, y, width=1, weightx=0.0, anchor=None):
+        c = GridBagConstraints()
+        c.gridx = x
+        c.gridy = y
+        c.gridwidth = width
+        c.weightx = weightx
+        c.fill = GridBagConstraints.HORIZONTAL
+        c.anchor = GridBagConstraints.WEST if anchor is None else anchor
+        c.insets = Insets(3, 4, 3, 4)
+        return c
+
+    def _flow(self, components, align=None, hgap=8):
+        row = JPanel(FlowLayout(FlowLayout.LEFT if align is None else align, hgap, 0))
+        for c in components:
+            row.add(c)
+        return row
+
+    def _primary(self, button):
+        """Make the main action button stand out."""
+        f = button.getFont()
+        if f is not None:
+            button.setFont(f.deriveFont(Font.BOLD))
+        return button
+
+    def _is_dark_theme(self):
+        c = UIManager.getColor("Panel.background")
+        if c is None:
+            return False
+        return (0.299 * c.getRed() + 0.587 * c.getGreen() + 0.114 * c.getBlue()) < 128
+
+    def _make_html_pane(self, message):
+        pane = JEditorPane()
+        pane.setContentType("text/html")
+        pane.setEditable(False)
+        # Use the UI font / text colour of the current Burp theme for the page body
+        pane.putClientProperty(JEditorPane.HONOR_DISPLAY_PROPERTIES, True)
+        font = UIManager.getFont("Label.font")
+        if font is not None:
+            pane.setFont(font)
+        pane.setBorder(EmptyBorder(6, 10, 6, 10))
+        self._set_html(pane, "<html><body>" + message + "</body></html>")
+        return pane
+
+    def _set_html(self, pane, html):
+        """
+        Show report HTML on screen using colours that are readable in both the
+        light and the dark Burp theme. Saved files keep the original (light) styling.
+        """
+        if self._is_dark_theme():
+            pal = {"red": "#ff6b68", "orange": "#ffb454", "green": "#73c77a", "gray": "#9da0a2",
+                   "black": "#dddddd", "blue": "#6fa8dc", "th": "#45494a", "pre": "#2b2b2b", "line": "#5e6060"}
+        else:
+            pal = {"red": "#c62828", "orange": "#b85c00", "green": "#2e7d32", "gray": "#6b6b6b",
+                   "black": "#000000", "blue": "#2f5f8f", "th": "#e6e9ed", "pre": "#f4f5f7", "line": "#c8ccd0"}
+        h = unicode(html)
+        h = h.replace("font-family: Monospaced; font-size: 12px;", "")
+        h = h.replace(" font-size: 12px;", "")
+        h = re.sub(r"(?<!-)color:\s*(red|orange|green|gray|black)\b", lambda m: "color: " + pal[m.group(1)], h)
+        h = h.replace("#336699", pal["blue"])
+        h = h.replace("background-color: #f0f0f0", "background-color: " + pal["th"])
+        h = h.replace("background-color: #eee; border: 1px solid #ccc",
+                      "background-color: {}; border: 1px solid {}".format(pal["pre"], pal["line"]))
+
+        # Thin grid lines instead of Swing's heavy default table borders
+        bg = pane.getBackground()
+        bg_hex = "#ffffff" if bg is None else "#%02x%02x%02x" % (bg.getRed(), bg.getGreen(), bg.getBlue())
+        h = re.sub(r"<table border='1' cellpadding='5' cellspacing='0'[^>]*>",
+                   "<table border='0' cellpadding='6' cellspacing='1' bgcolor='{}'>".format(pal["line"]), h)
+        h = h.replace("<td", "<td bgcolor='{}'".format(bg_hex))
+        # Raw header block: a shaded box (a styled <pre> renders badly in Swing)
+        h = re.sub(r"<pre style='[^']*'>\s*",
+                   "<table border='0' cellpadding='10' cellspacing='0' width='100%'><tr><td bgcolor='{}'><pre>".format(pal["pre"]), h)
+        h = h.replace("</pre>", "</pre></td></tr></table>")
+        pane.setText(h)
+        pane.setCaretPosition(0)
+
+    # --- Bulk Scan tab ---------------------------------------------------------
+    def _build_bulk_panel(self):
+        # 1. Targets
+        targets = JPanel(BorderLayout(0, 6))
+        targets.add(self._hint("One URL per line (commas also work). No scheme = https is tried first, then http."),
+                    BorderLayout.NORTH)
+        self._url_input = JTextArea(8, 40)
+        self._url_input.setFont(Font("Monospaced", Font.PLAIN, 12))
+        self._url_input.getDocument().addDocumentListener(_CallbackDocumentListener(self._update_url_count))
+        targets.add(JScrollPane(self._url_input), BorderLayout.CENTER)
+        targets_footer = JPanel(BorderLayout())
+        self._url_count_label = self._hint("0 URLs")
+        targets_footer.add(self._url_count_label, BorderLayout.WEST)
+        targets_footer.add(JButton("Clear", actionPerformed=self.clear_urls), BorderLayout.EAST)
+        targets.add(targets_footer, BorderLayout.SOUTH)
+
+        # 2. Cookies
+        cookies = JPanel(BorderLayout(0, 6))
+        cookie_form = JPanel(GridBagLayout())
+        self._cookie_target = JComboBox()
+        self._cookie_target.setEditable(True)
+        self._cookie_target.setToolTipText("host (example.com), wildcard (*.example.com), host:port, "
+                                           "URL prefix (https://example.com/app) or * for every host")
+        load_hosts = JButton("Load Hosts", actionPerformed=self.load_hosts_into_combo)
+        load_hosts.setToolTipText("Fill the list with the hosts from the Targets box")
+        self._cookie_value = JTextField(20, actionPerformed=self.add_cookie_rule)
+        self._cookie_value.setToolTipText("e.g. SESSIONID=abc123; token=xyz  (a leading 'Cookie:' is stripped automatically)")
+        cookie_form.add(JLabel("Apply to"), self._gbc(0, 0))
+        cookie_form.add(self._cookie_target, self._gbc(1, 0, 1, 1.0))
+        cookie_form.add(load_hosts, self._gbc(2, 0))
+        cookie_form.add(JLabel("Cookie"), self._gbc(0, 1))
+        cookie_form.add(self._cookie_value, self._gbc(1, 1, 2, 1.0))
+        cookie_form.add(self._flow([JButton("Add", actionPerformed=self.add_cookie_rule),
+                                    JButton("Add to All Hosts", actionPerformed=self.add_cookie_all_hosts)], None, 6),
+                        self._gbc(1, 2, 2, 1.0))
+        cookies.add(cookie_form, BorderLayout.NORTH)
+
+        self._cookie_model = DefaultTableModel(["Target", "Cookie"], 0)
+        self._cookie_table = JTable(self._cookie_model)  # cells are editable by double-click
+        self._cookie_table.getColumnModel().getColumn(0).setPreferredWidth(160)
+        self._cookie_table.getColumnModel().getColumn(1).setPreferredWidth(320)
+        cookie_scroll = JScrollPane(self._cookie_table)
+        cookie_scroll.setPreferredSize(Dimension(300, 70))
+        cookies.add(cookie_scroll, BorderLayout.CENTER)
+        cookies_footer = JPanel(BorderLayout())
+        cookies_footer.add(self._hint("Double-click a cell to edit it."), BorderLayout.WEST)
+        cookies_footer.add(self._flow([JButton("Remove Selected", actionPerformed=self.remove_cookie_rule),
+                                       JButton("Clear All", actionPerformed=self.clear_cookie_rules)], FlowLayout.RIGHT, 6),
+                           BorderLayout.EAST)
+        cookies.add(cookies_footer, BorderLayout.SOUTH)
+
+        inputs = JPanel(GridLayout(1, 2, 10, 0))
+        inputs.add(self._section("1. Targets", targets))
+        inputs.add(self._section("2. Cookies (optional)", cookies))
+
+        # 3. Options
+        self._use_path_checkbox = JCheckBox("Test the path as entered", True)
+        self._use_path_checkbox.setToolTipText("Ticked: each URL is requested with its own path. "
+                                               "Unticked: the path is ignored and only '/' of each host is tested (duplicate hosts are merged)")
+        self._optional_checkbox = JCheckBox("Also test Permissions-Policy and Referrer-Policy", False)
+        self._profile_combo = self._make_profile_combo()
+        options = self._flow([self._use_path_checkbox, self._optional_checkbox,
+                              JLabel("   Profile"), self._profile_combo], None, 12)
+
+        # Action bar
+        self._run_button = self._primary(JButton("Run Scan", actionPerformed=self.start_scan))
+        self._stop_button = JButton("Stop", actionPerformed=self.stop_scan)
+        self._report_button = JButton("Report", actionPerformed=self.show_report)
+        self._report_button.setToolTipText("Summary table + one example response (report wording)")
+        self._details_button = JButton("Details", actionPerformed=self.show_details)
+        self._details_button.setToolTipText("Every header check for every URL")
+        self._save_button = JButton("Save...", actionPerformed=self.show_save_options)
+        self._stop_button.setEnabled(False)
+        self._report_button.setEnabled(False)
+        self._details_button.setEnabled(False)
+        self._save_button.setEnabled(False)
+
+        self._progress = JProgressBar(0, 100)
+        self._progress.setStringPainted(True)
+        self._progress.setString("")
+        self._progress.setPreferredSize(Dimension(200, 22))
+        self._status_label = JLabel("Ready")
+        progress_row = JPanel(BorderLayout(10, 0))
+        progress_row.add(self._progress, BorderLayout.WEST)
+        progress_row.add(self._status_label, BorderLayout.CENTER)
+
+        actions = JPanel(BorderLayout(12, 0))
+        actions.add(self._flow([self._run_button, self._stop_button], None, 6), BorderLayout.WEST)
+        actions.add(progress_row, BorderLayout.CENTER)
+        actions.add(self._flow([JLabel("View"), self._report_button, self._details_button, self._save_button],
+                               FlowLayout.RIGHT, 6), BorderLayout.EAST)
+
+        footer = JPanel(BorderLayout(0, 8))
+        footer.add(self._section("3. Options", options), BorderLayout.NORTH)
+        footer.add(actions, BorderLayout.SOUTH)
+
+        top = JPanel(BorderLayout(0, 8))
+        top.setBorder(EmptyBorder(10, 10, 8, 10))
+        top.add(inputs, BorderLayout.CENTER)
+        top.add(footer, BorderLayout.SOUTH)
+
+        # Results
+        self._results_output = self._make_html_pane("Add your targets above, then click <b>Run Scan</b>. "
+                                                    "The report opens here automatically when the scan finishes.")
+        results = JPanel(BorderLayout())
+        results.setBorder(EmptyBorder(0, 10, 10, 10))
+        results.add(JScrollPane(self._results_output), BorderLayout.CENTER)
+
+        split = JSplitPane(JSplitPane.VERTICAL_SPLIT, top, results)
+        split.setResizeWeight(0.0)       # extra space goes to the results
+        split.setContinuousLayout(True)
+        split.setBorder(None)
+        return split
+
+    def _count_urls(self):
+        n = 0
+        for line in self._url_input.getText().splitlines():
+            n += len([u for u in line.split(",") if u.strip()])
+        return n
+
+    def _update_url_count(self):
+        n = self._count_urls()
+        self._url_count_label.setText("{} URL{}".format(n, "" if n == 1 else "s"))
+
+    def clear_urls(self, event):
+        self._url_input.setText("")
+        self._url_input.requestFocusInWindow()
+
+    def _scan_task(self, url, results_summary, total):
+        """One URL of a bulk scan + progress update."""
+        try:
+            self.process_single_url(url, results_summary)
+        finally:
+            with self._scan_lock:
+                self._scan_done += 1
+                done = self._scan_done
+            SwingUtilities.invokeLater(lambda: self._update_progress(done, total))
+
+    def _update_progress(self, done, total):
+        if not self._is_scanning:
+            return
+        self._progress.setMaximum(max(total, 1))
+        self._progress.setValue(done)
+        self._progress.setString("{} / {}".format(done, total))
+        self._status_label.setText("Scanning... {} of {} done".format(done, total))
+
+    # --- Single URL Test tab ---------------------------------------------------
     def _build_single_url_panel(self):
-        panel = JPanel(BorderLayout(10, 10))
-        form = Box.createVerticalBox()
+        form = JPanel(GridBagLayout())
 
-        def add_row(label_text, components):
-            row = Box.createHorizontalBox()
-            row.setAlignmentX(0.0)
-            label = JLabel(label_text)
-            label.setPreferredSize(Dimension(120, 26))
-            label.setMinimumSize(Dimension(120, 26))
-            label.setMaximumSize(Dimension(120, 26))
-            row.add(label)
-            first = True
-            for c in components:
-                if not first:
-                    row.add(Box.createHorizontalStrut(8))
-                row.add(c)
-                first = False
-            form.add(row)
-            form.add(Box.createVerticalStrut(6))
-
-        intro = JLabel("Test one exact URL / path. The request is sent exactly as entered and the result is shown below.")
-        intro.setAlignmentX(0.0)
-        form.add(intro)
-        form.add(Box.createVerticalStrut(8))
-
-        # Row 1: method + URL + button
+        # Row 0: method + URL + button
         self._single_method = JComboBox()
         self._single_method.addItem("GET")
         self._single_method.addItem("POST")
-        self._single_method.setPreferredSize(Dimension(80, 26))
-        self._single_method.setMaximumSize(Dimension(80, 26))
-        self._single_url = JTextField(60, actionPerformed=self.start_single_test)
-        self._single_url.setMaximumSize(Dimension(4000, 26))
-        self._single_url.setToolTipText("e.g. https://example.com/api/v1/users?id=1  (no scheme = try https, then http)")
-        self._single_button = JButton("Test URL", actionPerformed=self.start_single_test)
-        add_row("URL:", [self._single_method, self._single_url, self._single_button])
+        self._single_url = JTextField(40, actionPerformed=self.start_single_test)
+        self._single_url.setToolTipText("e.g. https://example.com/api/v1/users?id=1  (no scheme = try https, then http). Press Enter to test")
+        self._single_button = self._primary(JButton("Test URL", actionPerformed=self.start_single_test))
+        form.add(JLabel("URL"), self._gbc(0, 0))
+        form.add(self._single_method, self._gbc(1, 0))
+        form.add(self._single_url, self._gbc(2, 0, 1, 1.0))
+        self._single_stop_button = JButton("Stop", actionPerformed=self.stop_single_test)
+        self._single_stop_button.setEnabled(False)
+        self._single_stop_button.setToolTipText("Cancel the running test")
+        form.add(self._single_button, self._gbc(3, 0))
+        form.add(self._single_stop_button, self._gbc(4, 0))
 
-        # Row 2: cookie
-        self._single_cookie = JTextField(60)
-        self._single_cookie.setMaximumSize(Dimension(4000, 26))
+        # Row 1-3: credentials
+        self._single_cookie = JTextField(40, actionPerformed=self.start_single_test)
         self._single_cookie.setToolTipText("Optional. e.g. SESSIONID=abc123; token=xyz")
-        add_row("Cookie:", [self._single_cookie])
-
-        # Row 3: token
-        self._single_token = JTextField(60)
-        self._single_token.setMaximumSize(Dimension(4000, 26))
+        self._single_token = JTextField(40, actionPerformed=self.start_single_test)
         self._single_token.setToolTipText("Optional. Sent as 'Authorization'. A bare token becomes 'Bearer <token>'; "
                                           "'Basic xxx' / 'Bearer xxx' are sent as typed")
-        add_row("Token:", [self._single_token])
+        form.add(JLabel("Cookie"), self._gbc(0, 1))
+        form.add(self._single_cookie, self._gbc(1, 1, 4, 1.0))
+        form.add(JLabel("Token"), self._gbc(0, 2))
+        form.add(self._single_token, self._gbc(1, 2, 4, 1.0))
+        form.add(self._hint("Cookie and Token are optional. The token is sent as the Authorization header "
+                            "(a bare token becomes 'Bearer <token>')."), self._gbc(1, 3, 4, 1.0))
 
-        # Row 4: options
-        self._single_follow = JCheckBox("Follow redirects", False)
-        self._single_follow.setToolTipText("Unticked = analyse the response of this exact path, even if it is a 3xx redirect")
+        # Row 4: POST body (only shown for POST)
         self._single_ctype = JComboBox()
         self._single_ctype.setEditable(True)
         self._single_ctype.addItem("application/json")
         self._single_ctype.addItem("application/x-www-form-urlencoded")
         self._single_ctype.addItem("text/plain")
-        self._single_ctype.setPreferredSize(Dimension(280, 26))
-        self._single_ctype.setMaximumSize(Dimension(320, 26))
-        add_row("Options:", [self._single_follow, JLabel("   POST Content-Type:"), self._single_ctype, Box.createHorizontalGlue()])
-
-        # Row 5: POST body
-        self._single_body = JTextArea(4, 60)
+        self._single_body = JTextArea(4, 40)
         self._single_body.setFont(Font("Monospaced", Font.PLAIN, 12))
-        body_scroll = JScrollPane(self._single_body)
-        body_scroll.setPreferredSize(Dimension(800, 80))
-        body_scroll.setMaximumSize(Dimension(4000, 120))
-        add_row("POST body:", [body_scroll])
+        self._single_body_panel = JPanel(BorderLayout(0, 4))
+        self._single_body_panel.add(self._flow([JLabel("Content-Type"), self._single_ctype], None, 6), BorderLayout.NORTH)
+        self._single_body_panel.add(JScrollPane(self._single_body), BorderLayout.CENTER)
+        self._single_body_label = JLabel("POST body")
+        form.add(self._single_body_label, self._gbc(0, 4, 1, 0.0, GridBagConstraints.NORTHWEST))
+        form.add(self._single_body_panel, self._gbc(1, 4, 4, 1.0))
 
-        # Body / Content-Type only apply to POST
+        # Row 5: options
+        self._single_follow = JCheckBox("Follow redirects", False)
+        self._single_follow.setToolTipText("Unticked = analyse the response of this exact path, even if it is a 3xx redirect")
+        self._single_optional = JCheckBox("Also test Permissions-Policy and Referrer-Policy", False)
+        self._single_profile = self._make_profile_combo()
+        form.add(JLabel("Options"), self._gbc(0, 5))
+        form.add(self._flow([self._single_follow, self._single_optional, JLabel("   Profile"), self._single_profile], None, 12),
+                 self._gbc(1, 5, 4, 1.0))
+
+        self._single_form = form
         self._single_method.addActionListener(_CallbackActionListener(self.on_single_method_changed))
         self.on_single_method_changed(None)
 
-        panel.add(form, BorderLayout.NORTH)
+        self._single_output = self._make_html_pane("Enter one URL above and click <b>Test URL</b> (or press Enter). "
+                                                   "The exact path you type is requested and the result is shown here.")
 
-        self._single_output = JEditorPane("text/html", "<html><body>Enter a URL and click 'Test URL'.</body></html>")
-        self._single_output.setFont(Font("Monospaced", Font.PLAIN, 12))
-        self._single_output.setEditable(False)
+        panel = JPanel(BorderLayout(0, 8))
+        panel.setBorder(EmptyBorder(10, 10, 10, 10))
+        panel.add(self._section("Request", form), BorderLayout.NORTH)
         panel.add(JScrollPane(self._single_output), BorderLayout.CENTER)
         return panel
 
     def on_single_method_changed(self, event):
+        """The body / Content-Type inputs only exist for POST."""
         is_post = unicode(self._single_method.getSelectedItem()) == u"POST"
-        self._single_body.setEnabled(is_post)
-        self._single_ctype.setEnabled(is_post)
+        self._single_body_label.setVisible(is_post)
+        self._single_body_panel.setVisible(is_post)
+        self._single_form.revalidate()
+        self._single_form.repaint()
 
     def _normalize_token(self, raw):
         """Turn the Token field into an Authorization header value."""
@@ -1232,17 +1472,22 @@ class BurpExtender(IBurpExtender, ITab):
         cookie = self._normalize_cookie(self._single_cookie.getText())
         auth = self._normalize_token(self._single_token.getText())
         follow = self._single_follow.isSelected()
+        include_optional = self._single_optional.isSelected()
+        profile_choice = unicode(self._single_profile.getSelectedItem())
         ctype_item = self._single_ctype.getEditor().getItem()
         ctype = unicode(ctype_item).replace("\r", "").replace("\n", "").strip() if ctype_item else ""
         body = unicode(self._single_body.getText() or "") if method == u"POST" else u""
 
         self._single_running = True
+        self._single_run_id = getattr(self, "_single_run_id", 0) + 1
+        run_id = self._single_run_id
+        self._single_stop_button.setEnabled(True)
         self._single_button.setEnabled(False)
         self._single_button.setText("Testing...")
-        self._single_output.setText(u"<html><body>Sending {} request to {} ...</body></html>".format(
+        self._set_html(self._single_output, u"<html><body>Sending {} request to {} ...</body></html>".format(
             cgi.escape(method), cgi.escape(url)))
 
-        t = threading.Thread(target=lambda: self._run_single_test(url, method, cookie, auth, ctype, body, follow))
+        t = threading.Thread(target=lambda: self._run_single_test(url, method, cookie, auth, ctype, body, follow, include_optional, profile_choice, run_id))
         t.start()
 
     def _build_raw_request(self, method, host, port, is_https, path, cookie, auth, ctype, body):
@@ -1269,7 +1514,7 @@ class BurpExtender(IBurpExtender, ITab):
             body_bytes = JString(body or u"").getBytes("UTF-8")
         return self._helpers.buildHttpMessage(headers, body_bytes)
 
-    def _single_request_chain(self, start_url, method, cookie, auth, ctype, body, follow):
+    def _single_request_chain(self, start_url, method, cookie, auth, ctype, body, follow, run_id=None):
         """Send the request (optionally following redirects) and return a result dict."""
         MAX_REDIRECTS = 5
         current = start_url
@@ -1281,6 +1526,8 @@ class BurpExtender(IBurpExtender, ITab):
         hops = []
 
         for i in range(MAX_REDIRECTS + 1):
+            if run_id is not None and run_id != self._single_run_id:
+                raise Exception("Stopped")
             p = urlparse.urlparse(current)
             scheme = (p.scheme or "").lower()
             host = p.hostname
@@ -1337,7 +1584,7 @@ class BurpExtender(IBurpExtender, ITab):
             }
         raise Exception("Too many redirects")
 
-    def _run_single_test(self, url_input, method, cookie, auth, ctype, body, follow):
+    def _run_single_test(self, url_input, method, cookie, auth, ctype, body, follow, include_optional=False, profile_choice="Auto", run_id=0):
         """Background thread: send the request, analyse it, and push the HTML to the UI."""
         try:
             targets = []
@@ -1351,8 +1598,10 @@ class BurpExtender(IBurpExtender, ITab):
             result = None
             last_error = None
             for attempt in targets:
+                if run_id != self._single_run_id:
+                    return      # stopped by the user
                 try:
-                    result = self._single_request_chain(attempt, method, cookie, auth, ctype, body, follow)
+                    result = self._single_request_chain(attempt, method, cookie, auth, ctype, body, follow, run_id)
                     break
                 except Exception as e:
                     last_error = unicode(e)
@@ -1361,21 +1610,31 @@ class BurpExtender(IBurpExtender, ITab):
                 html = u"<html><body><p style='color:red;'><b>Error testing {}: {}</b></p></body></html>".format(
                     cgi.escape(url_input), cgi.escape(last_error or "unknown error"))
             else:
-                missing, header_details = self._analyze_headers(result["headers"], result["url"])
+                missing, header_details = self._analyze_headers(result["headers"], result["url"], include_optional, profile_choice)
                 html = self._generate_single_html(result, missing, header_details, follow)
         except Exception as e:
             import traceback
             traceback.print_exc()
             html = u"<html><body><p style='color:red;'><b>Error: {}</b></p></body></html>".format(cgi.escape(unicode(e)))
 
-        SwingUtilities.invokeLater(lambda: self._finish_single_test(html))
+        SwingUtilities.invokeLater(lambda: self._finish_single_test(html, run_id))
 
-    def _finish_single_test(self, html):
+    def stop_single_test(self, event):
+        """Cancel the running test: the UI is released at once and a late response is ignored."""
+        if not self._single_running:
+            return
+        self._single_run_id += 1        # invalidates the running test
+        self._finish_single_test("<html><body><p style='color:gray;'><b>Stopped.</b> The test was cancelled.</p></body></html>",
+                                 self._single_run_id)
+
+    def _finish_single_test(self, html, run_id=None):
+        if run_id is not None and run_id != getattr(self, "_single_run_id", run_id):
+            return      # result of a test that was stopped
         self._single_running = False
+        self._single_stop_button.setEnabled(False)
         self._single_button.setEnabled(True)
         self._single_button.setText("Test URL")
-        self._single_output.setText(html)
-        self._single_output.setCaretPosition(0)
+        self._set_html(self._single_output, html)
 
     def _generate_single_html(self, result, missing, header_details, follow):
         status = result["status"]
@@ -1397,6 +1656,8 @@ class BurpExtender(IBurpExtender, ITab):
         elif 300 <= status < 400 and not follow:
             out.append("<p style='color:gray;'><i>This path answered with a redirect and it was analysed as-is. "
                        "Tick 'Follow redirects' to analyse the final page instead.</i></p>")
+
+        out.append(self._profile_line(header_details))
 
         sent = []
         if result["cookie_sent"]:
