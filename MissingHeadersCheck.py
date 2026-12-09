@@ -2,13 +2,15 @@
 from burp import IBurpExtender, ITab
 from javax.swing import (JPanel, JTextArea, JButton, JScrollPane,
                          Box, JLabel, JSplitPane, JEditorPane, JFileChooser, JOptionPane,
-                         JTable, JComboBox, JTextField)
+                         JTable, JComboBox, JTextField, JCheckBox, JTabbedPane)
 from javax.swing import SwingUtilities
 from javax.swing.table import DefaultTableModel
 from java.awt import Font, BorderLayout, Dimension
+from java.awt.event import ActionListener
 from java.io import File, BufferedWriter, FileWriter
 from java.net import URL
 from java.util import ArrayList
+from java.lang import String as JString
 from java.util.concurrent import Executors, TimeUnit
 import threading
 import urlparse # Use urlparse for Python 2.7 (Jython)
@@ -198,6 +200,15 @@ def _check_cache_control_value(present_headers_map):
     return ("Misconfigured", "Neither 'no-store' nor 'no-cache' is set; response may be cached and reused without revalidation")
 # ---------------------------------------------------------------------------
 
+class _CallbackActionListener(ActionListener):
+    """Explicit ActionListener wrapper (JComboBox already has its own actionPerformed method,
+    so Jython's 'component.actionPerformed = fn' shortcut cannot be used on it)."""
+    def __init__(self, callback):
+        self._callback = callback
+
+    def actionPerformed(self, event):
+        self._callback(event)
+
 class BurpExtender(IBurpExtender, ITab):
 
     def registerExtenderCallbacks(self, callbacks):
@@ -263,6 +274,14 @@ class BurpExtender(IBurpExtender, ITab):
         self._cookie_rules = []
         # --- End Cookie Panel ---
 
+        # --- NEW: Path mode ---
+        path_row = Box.createHorizontalBox()
+        self._use_path_checkbox = JCheckBox("Test the path as entered  (untick = ignore the path and test '/' of each host)", True)
+        path_row.add(self._use_path_checkbox)
+        path_row.add(Box.createHorizontalGlue())
+        input_box.add(path_row)
+        input_box.add(Box.createVerticalStrut(8))
+
         # --- NEW: Button Panel with 3 Buttons ---
         button_panel = Box.createHorizontalBox()
         self._run_button = JButton("Run Scan", actionPerformed=self.start_scan)
@@ -309,6 +328,13 @@ class BurpExtender(IBurpExtender, ITab):
         results_panel.add(results_box, BorderLayout.CENTER)
         self._panel.setBottomComponent(results_panel)
 
+        # --- NEW: Single URL Test tab ---
+        self._single_running = False
+        self._single_panel = self._build_single_url_panel()
+        self._main_tabs = JTabbedPane()
+        self._main_tabs.addTab("Bulk Scan", self._panel)
+        self._main_tabs.addTab("Single URL Test", self._single_panel)
+
         callbacks.addSuiteTab(self)
         print("Missing Header Checker extension loaded.")
 
@@ -316,7 +342,7 @@ class BurpExtender(IBurpExtender, ITab):
         return "Missing Headers"
 
     def getUiComponent(self):
-        return self._panel
+        return self._main_tabs
 
     def make_request_with_timeout(self, http_service, request_bytes, timeout_seconds):
         """Helper to execute makeHttpRequest with a timeout."""
@@ -509,6 +535,7 @@ class BurpExtender(IBurpExtender, ITab):
 
         # Take a snapshot of cookie rules (read on the Swing thread)
         self._cookie_rules = self._snapshot_cookie_rules()
+        self._use_given_path = self._use_path_checkbox.isSelected()
 
         # Run the full scan
         thread = threading.Thread(target=self.scan_urls) 
@@ -645,88 +672,9 @@ class BurpExtender(IBurpExtender, ITab):
         try:
             response_info = self._helpers.analyzeResponse(response_to_analyze.getResponse())
             headers = response_info.getHeaders()
-            
-            present_headers_map = {}
-            for h in headers:
-                if ":" in h:
-                    parts = h.split(":", 1)
-                    present_headers_map[parts[0].strip().lower()] = parts[1].strip()
 
-            missing = []
+            missing, header_details = self._analyze_headers(headers, final_url_for_analysis)
             header_details["_cookie_applied"] = last_cookie_applied
-            final_url_scheme =urlparse.urlparse(final_url_for_analysis).scheme
-
-            # 1. X-Content-Type-Options
-            header_name_lower = "x-content-type-options"
-            raw_value = present_headers_map.get(header_name_lower)
-            status, note = _check_xcto_value(raw_value)
-            header_details["X-Content-Type-Options"] = (status, raw_value or "", note)
-            if status in ("Missing", "Misconfigured"):
-                missing.append("X-Content-Type-Options" + (" (Misconfigured)" if status == "Misconfigured" else ""))
-
-            # 2. Referrer-Policy
-            header_name_lower = "referrer-policy"
-            if header_name_lower not in present_headers_map:
-                missing.append("Referrer-Policy")
-                header_details["Referrer-Policy"] = ("Missing", "", "")
-            else:
-                header_details["Referrer-Policy"] = ("Present", present_headers_map[header_name_lower], "")
-                
-            # 3. Permissions-Policy
-            header_name_lower = "permissions-policy"
-            if header_name_lower not in present_headers_map:
-                missing.append("Permissions-Policy")
-                header_details["Permissions-Policy"] = ("Missing", "", "")
-            else:
-                header_details["Permissions-Policy"] = ("Present", present_headers_map[header_name_lower], "")
-
-            # 4. Strict-Transport-Security
-            header_name_lower = "strict-transport-security"
-            if final_url_scheme == "https":
-                raw_value = present_headers_map.get(header_name_lower)
-                status, note = _check_hsts_value(raw_value)
-                header_details["Strict-Transport-Security"] = (status, raw_value or "", note)
-                if status in ("Missing", "Misconfigured"):
-                    missing.append("Strict-Transport-Security" + (" (Misconfigured)" if status == "Misconfigured" else ""))
-            else:
-                header_details["Strict-Transport-Security"] = ("N/A (HTTP)", "", "HSTS only applies to HTTPS responses")
-
-            # 5. CSP / XFO Logic
-            csp_raw = present_headers_map.get("content-security-policy")
-            csp_status, csp_note = _check_csp_value(csp_raw)
-            header_details["Content-Security-Policy"] = (csp_status, csp_raw or "", csp_note)
-            if csp_status in ("Missing", "Misconfigured"):
-                missing.append("Content-Security-Policy" + (" (Misconfigured)" if csp_status == "Misconfigured" else ""))
-
-            has_frame_ancestors = bool(csp_raw) and "frame-ancestors" in csp_raw.lower()
-            xfo_raw = present_headers_map.get("x-frame-options")
-            if xfo_raw is None and has_frame_ancestors:
-                header_details["X-Frame-Options"] = ("N/A (Covered by CSP)", "", "'frame-ancestors' directive present in CSP")
-            else:
-                xfo_status, xfo_note = _check_xfo_value(xfo_raw)
-                header_details["X-Frame-Options"] = (xfo_status, xfo_raw or "", xfo_note)
-                if xfo_status in ("Missing", "Misconfigured"):
-                    missing.append("X-Frame-Options" + (" (Misconfigured)" if xfo_status == "Misconfigured" else ""))
-
-            # 6. X-XSS-Protection (deprecated - absence is fine, presence must be '0')
-            xxss_raw = present_headers_map.get("x-xss-protection")
-            xxss_status, xxss_note = _check_xxss_value(xxss_raw)
-            header_details["X-XSS-Protection"] = (xxss_status, xxss_raw or "", xxss_note)
-            if xxss_status == "Misconfigured":
-                missing.append("X-XSS-Protection (Misconfigured)")
-
-            # 7. Access-Control-Allow-Methods (only meaningful if server returned it)
-            acam_raw = present_headers_map.get("access-control-allow-methods")
-            acam_status, acam_note = _check_cors_methods_value(acam_raw)
-            header_details["Access-Control-Allow-Methods"] = (acam_status, acam_raw or "", acam_note)
-            if acam_status == "Misconfigured":
-                missing.append("Access-Control-Allow-Methods (Misconfigured)")
-
-            # 8. Cache-Control (+ Pragma / Expires / ETag as supporting evidence)
-            cache_status, cache_note = _check_cache_control_value(present_headers_map)
-            header_details["Cache-Control"] = (cache_status, present_headers_map.get("cache-control", ""), cache_note)
-            if cache_status in ("Missing", "Misconfigured"):
-                missing.append("Cache-Control" + (" (Misconfigured)" if cache_status == "Misconfigured" else ""))
 
             missing_list_str = ", ".join(sorted(missing))
             if not missing_list_str:
@@ -765,6 +713,15 @@ class BurpExtender(IBurpExtender, ITab):
         for line in lines:
             urls_on_line = [url.strip() for url in line.split(',')]
             all_urls.extend([url for url in urls_on_line if url])
+
+        # Path mode: unticked = ignore the path and test '/' of each host (duplicates removed)
+        if not getattr(self, "_use_given_path", True):
+            root_urls = []
+            for u in all_urls:
+                r = self._to_root_url(u)
+                if r and r not in root_urls:
+                    root_urls.append(r)
+            all_urls = root_urls
 
         if not all_urls:
             SwingUtilities.invokeLater(lambda: self.finish_scan_ui())
@@ -922,37 +879,7 @@ class BurpExtender(IBurpExtender, ITab):
             if header_details.get("_cookie_applied"):
                 report_html.append("<p style='color:#336699;'><i>Authenticated request: cookie was sent with this request.</i></p>")
 
-            report_html.append("<table border='1' cellpadding='5' cellspacing='0' style='border-collapse: collapse; font-size: 12px;'>")
-            report_html.append("<tr style='background-color: #f0f0f0;'>")
-            report_html.append("<th>Header Name</th>")
-            report_html.append("<th>Status</th>")
-            report_html.append("<th>Value</th>")
-            report_html.append("<th>Note</th>")
-            report_html.append("</tr>")
-
-            # Loop through the headers in our defined order
-            for header_name_in_order in HEADERS_TO_CHECK:
-                if header_name_in_order in header_details:
-                    status, value, note = header_details[header_name_in_order]
-                    
-                    color = "black"
-                    if status == "Missing":
-                        color = "red"
-                    elif status == "Misconfigured":
-                        color = "orange"
-                    elif status == "Present":
-                        color = "green"
-                    elif "N/A" in status:
-                        color = "gray"
-
-                    report_html.append("<tr>")
-                    report_html.append("<td>{}</td>".format(cgi.escape(header_name_in_order)))
-                    report_html.append("<td style='color: {};'><b>{}</b></td>".format(color, cgi.escape(status)))
-                    report_html.append("<td>{}</td>".format(cgi.escape(value)))
-                    report_html.append("<td>{}</td>".format(cgi.escape(note) if note else ""))
-                    report_html.append("</tr>")
-            
-            report_html.append("</table>")
+            report_html.append(self._render_header_table(header_details))
         report_html.append("</body></html>")
         return "\n".join(report_html)
 
@@ -1050,3 +977,448 @@ class BurpExtender(IBurpExtender, ITab):
                 SwingUtilities.invokeLater(lambda: self._results_output.setText(
                     "<html><body>Error saving file: " + str(e) + "</body></html>"
                 ))
+
+    def _analyze_headers(self, headers, final_url):
+        """
+        Run every header check against a list of raw response header lines.
+        Returns (missing_list, header_details_dict). Shared by Bulk Scan and Single URL Test.
+        """
+        header_details = {}
+        present_headers_map = {}
+        for h in headers:
+            if ":" in h:
+                parts = h.split(":", 1)
+                present_headers_map[parts[0].strip().lower()] = parts[1].strip()
+
+        missing = []
+        final_url_scheme =urlparse.urlparse(final_url).scheme
+
+        # 1. X-Content-Type-Options
+        header_name_lower = "x-content-type-options"
+        raw_value = present_headers_map.get(header_name_lower)
+        status, note = _check_xcto_value(raw_value)
+        header_details["X-Content-Type-Options"] = (status, raw_value or "", note)
+        if status in ("Missing", "Misconfigured"):
+            missing.append("X-Content-Type-Options" + (" (Misconfigured)" if status == "Misconfigured" else ""))
+
+        # 2. Referrer-Policy
+        header_name_lower = "referrer-policy"
+        if header_name_lower not in present_headers_map:
+            missing.append("Referrer-Policy")
+            header_details["Referrer-Policy"] = ("Missing", "", "")
+        else:
+            header_details["Referrer-Policy"] = ("Present", present_headers_map[header_name_lower], "")
+
+        # 3. Permissions-Policy
+        header_name_lower = "permissions-policy"
+        if header_name_lower not in present_headers_map:
+            missing.append("Permissions-Policy")
+            header_details["Permissions-Policy"] = ("Missing", "", "")
+        else:
+            header_details["Permissions-Policy"] = ("Present", present_headers_map[header_name_lower], "")
+
+        # 4. Strict-Transport-Security
+        header_name_lower = "strict-transport-security"
+        if final_url_scheme == "https":
+            raw_value = present_headers_map.get(header_name_lower)
+            status, note = _check_hsts_value(raw_value)
+            header_details["Strict-Transport-Security"] = (status, raw_value or "", note)
+            if status in ("Missing", "Misconfigured"):
+                missing.append("Strict-Transport-Security" + (" (Misconfigured)" if status == "Misconfigured" else ""))
+        else:
+            header_details["Strict-Transport-Security"] = ("N/A (HTTP)", "", "HSTS only applies to HTTPS responses")
+
+        # 5. CSP / XFO Logic
+        csp_raw = present_headers_map.get("content-security-policy")
+        csp_status, csp_note = _check_csp_value(csp_raw)
+        header_details["Content-Security-Policy"] = (csp_status, csp_raw or "", csp_note)
+        if csp_status in ("Missing", "Misconfigured"):
+            missing.append("Content-Security-Policy" + (" (Misconfigured)" if csp_status == "Misconfigured" else ""))
+
+        has_frame_ancestors = bool(csp_raw) and "frame-ancestors" in csp_raw.lower()
+        xfo_raw = present_headers_map.get("x-frame-options")
+        if xfo_raw is None and has_frame_ancestors:
+            header_details["X-Frame-Options"] = ("N/A (Covered by CSP)", "", "'frame-ancestors' directive present in CSP")
+        else:
+            xfo_status, xfo_note = _check_xfo_value(xfo_raw)
+            header_details["X-Frame-Options"] = (xfo_status, xfo_raw or "", xfo_note)
+            if xfo_status in ("Missing", "Misconfigured"):
+                missing.append("X-Frame-Options" + (" (Misconfigured)" if xfo_status == "Misconfigured" else ""))
+
+        # 6. X-XSS-Protection (deprecated - absence is fine, presence must be '0')
+        xxss_raw = present_headers_map.get("x-xss-protection")
+        xxss_status, xxss_note = _check_xxss_value(xxss_raw)
+        header_details["X-XSS-Protection"] = (xxss_status, xxss_raw or "", xxss_note)
+        if xxss_status == "Misconfigured":
+            missing.append("X-XSS-Protection (Misconfigured)")
+
+        # 7. Access-Control-Allow-Methods (only meaningful if server returned it)
+        acam_raw = present_headers_map.get("access-control-allow-methods")
+        acam_status, acam_note = _check_cors_methods_value(acam_raw)
+        header_details["Access-Control-Allow-Methods"] = (acam_status, acam_raw or "", acam_note)
+        if acam_status == "Misconfigured":
+            missing.append("Access-Control-Allow-Methods (Misconfigured)")
+
+        # 8. Cache-Control (+ Pragma / Expires / ETag as supporting evidence)
+        cache_status, cache_note = _check_cache_control_value(present_headers_map)
+        header_details["Cache-Control"] = (cache_status, present_headers_map.get("cache-control", ""), cache_note)
+        if cache_status in ("Missing", "Misconfigured"):
+            missing.append("Cache-Control" + (" (Misconfigured)" if cache_status == "Misconfigured" else ""))
+
+        return missing, header_details
+
+    def _render_header_table(self, header_details):
+        """HTML table of the per-header results (used by Show Details and Single URL Test)."""
+        out = []
+        out.append("<table border='1' cellpadding='5' cellspacing='0' style='border-collapse: collapse; font-size: 12px;'>")
+        out.append("<tr style='background-color: #f0f0f0;'>")
+        out.append("<th>Header Name</th>")
+        out.append("<th>Status</th>")
+        out.append("<th>Value</th>")
+        out.append("<th>Note</th>")
+        out.append("</tr>")
+
+        # Loop through the headers in our defined order
+        for header_name_in_order in HEADERS_TO_CHECK:
+            if header_name_in_order in header_details:
+                status, value, note = header_details[header_name_in_order]
+
+                color = "black"
+                if status == "Missing":
+                    color = "red"
+                elif status == "Misconfigured":
+                    color = "orange"
+                elif status == "Present":
+                    color = "green"
+                elif "N/A" in status:
+                    color = "gray"
+
+                out.append("<tr>")
+                out.append(u"<td>{}</td>".format(cgi.escape(header_name_in_order)))
+                out.append(u"<td style='color: {};'><b>{}</b></td>".format(color, cgi.escape(status)))
+                out.append(u"<td>{}</td>".format(cgi.escape(value)))
+                out.append(u"<td>{}</td>".format(cgi.escape(note) if note else ""))
+                out.append("</tr>")
+
+        out.append("</table>")
+        return u"\n".join(out)
+
+    # --- Path mode helper (Bulk Scan) ---------------------------------------
+    def _to_root_url(self, url_str):
+        """'google.com/api?x=1' -> 'google.com/', 'https://a.com:8443/app' -> 'https://a.com:8443/'."""
+        u = url_str.strip()
+        if not u:
+            return ""
+        if re.match(r"^https?://", u, re.I):
+            p = urlparse.urlparse(u)
+            if not p.netloc:
+                return u
+            return p.scheme + "://" + p.netloc + "/"
+        return re.split(r"[/?#]", u, 1)[0] + "/"
+
+    # =========================================================================
+    # Single URL Test tab
+    # =========================================================================
+    def _build_single_url_panel(self):
+        panel = JPanel(BorderLayout(10, 10))
+        form = Box.createVerticalBox()
+
+        def add_row(label_text, components):
+            row = Box.createHorizontalBox()
+            row.setAlignmentX(0.0)
+            label = JLabel(label_text)
+            label.setPreferredSize(Dimension(120, 26))
+            label.setMinimumSize(Dimension(120, 26))
+            label.setMaximumSize(Dimension(120, 26))
+            row.add(label)
+            first = True
+            for c in components:
+                if not first:
+                    row.add(Box.createHorizontalStrut(8))
+                row.add(c)
+                first = False
+            form.add(row)
+            form.add(Box.createVerticalStrut(6))
+
+        intro = JLabel("Test one exact URL / path. The request is sent exactly as entered and the result is shown below.")
+        intro.setAlignmentX(0.0)
+        form.add(intro)
+        form.add(Box.createVerticalStrut(8))
+
+        # Row 1: method + URL + button
+        self._single_method = JComboBox()
+        self._single_method.addItem("GET")
+        self._single_method.addItem("POST")
+        self._single_method.setPreferredSize(Dimension(80, 26))
+        self._single_method.setMaximumSize(Dimension(80, 26))
+        self._single_url = JTextField(60, actionPerformed=self.start_single_test)
+        self._single_url.setMaximumSize(Dimension(4000, 26))
+        self._single_url.setToolTipText("e.g. https://example.com/api/v1/users?id=1  (no scheme = try https, then http)")
+        self._single_button = JButton("Test URL", actionPerformed=self.start_single_test)
+        add_row("URL:", [self._single_method, self._single_url, self._single_button])
+
+        # Row 2: cookie
+        self._single_cookie = JTextField(60)
+        self._single_cookie.setMaximumSize(Dimension(4000, 26))
+        self._single_cookie.setToolTipText("Optional. e.g. SESSIONID=abc123; token=xyz")
+        add_row("Cookie:", [self._single_cookie])
+
+        # Row 3: token
+        self._single_token = JTextField(60)
+        self._single_token.setMaximumSize(Dimension(4000, 26))
+        self._single_token.setToolTipText("Optional. Sent as 'Authorization'. A bare token becomes 'Bearer <token>'; "
+                                          "'Basic xxx' / 'Bearer xxx' are sent as typed")
+        add_row("Token:", [self._single_token])
+
+        # Row 4: options
+        self._single_follow = JCheckBox("Follow redirects", False)
+        self._single_follow.setToolTipText("Unticked = analyse the response of this exact path, even if it is a 3xx redirect")
+        self._single_ctype = JComboBox()
+        self._single_ctype.setEditable(True)
+        self._single_ctype.addItem("application/json")
+        self._single_ctype.addItem("application/x-www-form-urlencoded")
+        self._single_ctype.addItem("text/plain")
+        self._single_ctype.setPreferredSize(Dimension(280, 26))
+        self._single_ctype.setMaximumSize(Dimension(320, 26))
+        add_row("Options:", [self._single_follow, JLabel("   POST Content-Type:"), self._single_ctype, Box.createHorizontalGlue()])
+
+        # Row 5: POST body
+        self._single_body = JTextArea(4, 60)
+        self._single_body.setFont(Font("Monospaced", Font.PLAIN, 12))
+        body_scroll = JScrollPane(self._single_body)
+        body_scroll.setPreferredSize(Dimension(800, 80))
+        body_scroll.setMaximumSize(Dimension(4000, 120))
+        add_row("POST body:", [body_scroll])
+
+        # Body / Content-Type only apply to POST
+        self._single_method.addActionListener(_CallbackActionListener(self.on_single_method_changed))
+        self.on_single_method_changed(None)
+
+        panel.add(form, BorderLayout.NORTH)
+
+        self._single_output = JEditorPane("text/html", "<html><body>Enter a URL and click 'Test URL'.</body></html>")
+        self._single_output.setFont(Font("Monospaced", Font.PLAIN, 12))
+        self._single_output.setEditable(False)
+        panel.add(JScrollPane(self._single_output), BorderLayout.CENTER)
+        return panel
+
+    def on_single_method_changed(self, event):
+        is_post = unicode(self._single_method.getSelectedItem()) == u"POST"
+        self._single_body.setEnabled(is_post)
+        self._single_ctype.setEnabled(is_post)
+
+    def _normalize_token(self, raw):
+        """Turn the Token field into an Authorization header value."""
+        if raw is None:
+            return ""
+        v = unicode(raw).replace("\r", "").replace("\n", "").strip()
+        if v.lower().startswith("authorization:"):
+            v = v[14:].strip()
+        if not v:
+            return ""
+        if " " not in v:
+            v = "Bearer " + v
+        return v
+
+    def start_single_test(self, event):
+        """Read the form (Swing thread) and run the request in the background."""
+        if self._single_running:
+            return
+        url = unicode(self._single_url.getText() or "").strip()
+        if not url:
+            JOptionPane.showMessageDialog(self._single_panel, "Please enter a URL to test.")
+            return
+        method = unicode(self._single_method.getSelectedItem())
+        cookie = self._normalize_cookie(self._single_cookie.getText())
+        auth = self._normalize_token(self._single_token.getText())
+        follow = self._single_follow.isSelected()
+        ctype_item = self._single_ctype.getEditor().getItem()
+        ctype = unicode(ctype_item).replace("\r", "").replace("\n", "").strip() if ctype_item else ""
+        body = unicode(self._single_body.getText() or "") if method == u"POST" else u""
+
+        self._single_running = True
+        self._single_button.setEnabled(False)
+        self._single_button.setText("Testing...")
+        self._single_output.setText(u"<html><body>Sending {} request to {} ...</body></html>".format(
+            cgi.escape(method), cgi.escape(url)))
+
+        t = threading.Thread(target=lambda: self._run_single_test(url, method, cookie, auth, ctype, body, follow))
+        t.start()
+
+    def _build_raw_request(self, method, host, port, is_https, path, cookie, auth, ctype, body):
+        """Build a raw HTTP/1.1 request (Content-Length is added by Burp)."""
+        host_header = host
+        if port != (443 if is_https else 80):
+            host_header = "{}:{}".format(host, port)
+        headers = ArrayList()
+        headers.add(u"{} {} HTTP/1.1".format(method, path))
+        headers.add(u"Host: " + host_header)
+        headers.add("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+        headers.add("Accept: */*")
+        headers.add("Accept-Language: en-US,en;q=0.9")
+        headers.add("Connection: close")
+        if cookie:
+            headers.add(u"Cookie: " + cookie)
+        if auth:
+            headers.add(u"Authorization: " + auth)
+        body_bytes = None
+        if method == "POST":
+            if ctype:
+                headers.add(u"Content-Type: " + ctype)
+            body_bytes = JString(body or u"").getBytes("UTF-8")
+        return self._helpers.buildHttpMessage(headers, body_bytes)
+
+    def _single_request_chain(self, start_url, method, cookie, auth, ctype, body, follow):
+        """Send the request (optionally following redirects) and return a result dict."""
+        MAX_REDIRECTS = 5
+        current = start_url
+        cur_method = method
+        cur_body = body
+        sp = urlparse.urlparse(start_url)
+        start_host = (sp.hostname or "").lower()
+        start_https = sp.scheme.lower() == "https"
+        hops = []
+
+        for i in range(MAX_REDIRECTS + 1):
+            p = urlparse.urlparse(current)
+            scheme = (p.scheme or "").lower()
+            host = p.hostname
+            if scheme not in ("http", "https") or not host:
+                raise Exception("Invalid URL: " + current)
+            is_https = scheme == "https"
+            port = p.port or (443 if is_https else 80)
+            path = p.path if p.path else "/"
+            if not path.startswith("/"):
+                path = "/" + path
+            if p.query:
+                path = path + "?" + p.query
+            path = path.replace(" ", "%20")
+
+            # Credentials only go to the host the user typed (and never https -> http)
+            send_auth = host.lower() == start_host and not (start_https and not is_https)
+            request_bytes = self._build_raw_request(
+                cur_method, host, port, is_https, path,
+                cookie if send_auth else "", auth if send_auth else "", ctype, cur_body)
+
+            http_service = self._helpers.buildHttpService(host, port, is_https)
+            response, err_msg = self.make_request_with_timeout(http_service, request_bytes, 60)
+            if err_msg:
+                raise Exception(err_msg)
+            if not response or response.getResponse() is None:
+                raise Exception("Failed to connect (no response)")
+
+            response_info = self._helpers.analyzeResponse(response.getResponse())
+            status_code = response_info.getStatusCode()
+            headers = [unicode(h) for h in response_info.getHeaders()]
+            hops.append((cur_method, current, status_code))
+
+            if follow and status_code in (301, 302, 303, 307, 308) and i < MAX_REDIRECTS:
+                location = None
+                for h in headers:
+                    if h.lower().startswith("location:"):
+                        location = h.split(":", 1)[1].strip()
+                        break
+                if location:
+                    current = urlparse.urljoin(current, location)
+                    if status_code in (301, 302, 303) and cur_method != "GET":
+                        cur_method = "GET"   # same as a browser
+                        cur_body = u""
+                    continue
+
+            return {
+                "method": cur_method,
+                "url": current,
+                "status": status_code,
+                "headers": headers,
+                "hops": hops,
+                "cookie_sent": bool(cookie) and send_auth,
+                "auth_sent": bool(auth) and send_auth,
+            }
+        raise Exception("Too many redirects")
+
+    def _run_single_test(self, url_input, method, cookie, auth, ctype, body, follow):
+        """Background thread: send the request, analyse it, and push the HTML to the UI."""
+        try:
+            targets = []
+            lower_url = url_input.lower()
+            if not lower_url.startswith("http://") and not lower_url.startswith("https://"):
+                targets.append("https://" + url_input)
+                targets.append("http://" + url_input)
+            else:
+                targets.append(url_input)
+
+            result = None
+            last_error = None
+            for attempt in targets:
+                try:
+                    result = self._single_request_chain(attempt, method, cookie, auth, ctype, body, follow)
+                    break
+                except Exception as e:
+                    last_error = unicode(e)
+
+            if result is None:
+                html = u"<html><body><p style='color:red;'><b>Error testing {}: {}</b></p></body></html>".format(
+                    cgi.escape(url_input), cgi.escape(last_error or "unknown error"))
+            else:
+                missing, header_details = self._analyze_headers(result["headers"], result["url"])
+                html = self._generate_single_html(result, missing, header_details, follow)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            html = u"<html><body><p style='color:red;'><b>Error: {}</b></p></body></html>".format(cgi.escape(unicode(e)))
+
+        SwingUtilities.invokeLater(lambda: self._finish_single_test(html))
+
+    def _finish_single_test(self, html):
+        self._single_running = False
+        self._single_button.setEnabled(True)
+        self._single_button.setText("Test URL")
+        self._single_output.setText(html)
+        self._single_output.setCaretPosition(0)
+
+    def _generate_single_html(self, result, missing, header_details, follow):
+        status = result["status"]
+        out = [u"<html><body style='font-family: Monospaced; font-size: 12px;'>"]
+        out.append(u"<h2>Result for: {} {}</h2>".format(cgi.escape(result["method"]), cgi.escape(result["url"])))
+
+        status_color = "green"
+        if status >= 400:
+            status_color = "red"
+        elif status >= 300:
+            status_color = "orange"
+        out.append(u"<p><b>HTTP status:</b> <span style='color:{};'><b>{}</b></span></p>".format(status_color, status))
+
+        if len(result["hops"]) > 1:
+            out.append("<p><b>Redirect chain:</b></p><ol>")
+            for hop_method, hop_url, hop_status in result["hops"]:
+                out.append(u"<li>{} {} &rarr; {}</li>".format(cgi.escape(hop_method), cgi.escape(hop_url), hop_status))
+            out.append("</ol>")
+        elif 300 <= status < 400 and not follow:
+            out.append("<p style='color:gray;'><i>This path answered with a redirect and it was analysed as-is. "
+                       "Tick 'Follow redirects' to analyse the final page instead.</i></p>")
+
+        sent = []
+        if result["cookie_sent"]:
+            sent.append("Cookie")
+        if result["auth_sent"]:
+            sent.append("Authorization")
+        if sent:
+            out.append(u"<p style='color:#336699;'><i>Authenticated request: {} header sent.</i></p>".format(" + ".join(sent)))
+
+        if missing:
+            out.append(u"<p style='color:orange;'><b>{} header(s) missing or misconfigured:</b></p><ul>".format(len(missing)))
+            for m in sorted(missing):
+                out.append(u"<li>{}</li>".format(cgi.escape(m)))
+            out.append("</ul>")
+        else:
+            out.append("<p style='color:green;'><b>All required headers are present.</b></p>")
+
+        out.append(self._render_header_table(header_details))
+
+        out.append("<h3>Response headers</h3>")
+        out.append("<pre style='background-color: #eee; border: 1px solid #ccc; padding: 10px; word-wrap: break-word; white-space: pre-wrap;'>")
+        out.append(cgi.escape(u"\n".join(result["headers"])))
+        out.append("</pre>")
+        out.append("</body></html>")
+        return u"\n".join(out)
